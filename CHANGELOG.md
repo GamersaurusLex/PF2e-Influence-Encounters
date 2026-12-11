@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.43 — 2026-12-11
+
+- Show listed infiltration obstacle checks before other skills, while retaining GM approval for proposed approaches.
+
 ## 0.8.42 — 2026-11-27
 
 - Fixed Scene Carousel backdrop synchronization for all encounter types. The integration checks the current Carousel backdrop ID and actual tile image instead of caching its last request, so manual changes, stale tiles, replaced artwork, and returning to an encounter can be reconciled correctly.

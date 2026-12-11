@@ -5014,9 +5014,10 @@ async function requestCheck(encounter, type, selectedActorId = null, selectedNpc
   if (encounter.actorsActed?.[actor.id]) return ui.notifications.warn(`${actor.name} has already acted this ${isResearch ? "research interval" : (isChase || isSkill || isInfiltration) ? "round" : "phase"}.`);
   let options = "";
   let selectableSkills = [];
+  let attempts = [];
   if (type === "discovery") {
     const knownSkills = knownConfiguredSkills(actor, npc.discovery, npc, "secret");
-    const attempts = speculativeAttemptSkills(actor, npc, knownSkills);
+    attempts = speculativeAttemptSkills(actor, npc, knownSkills);
     selectableSkills = knownSkills;
     const knownOptions = knownSkills.map((skill) => { const mod = actorStatisticModifier(actor, skill); return `<option value="configured:${skill.id}">${esc(skill.label)}${mod === null ? "" : ` (${signed(mod)})`}</option>`; }).join("");
     const attemptOptions = attempts.map((skill) => { const mod = actorStatisticModifier(actor, skill); return `<option value="actor:${esc(skill.slug)}">${esc(skill.label)}${mod === null ? "" : ` (${signed(mod)})`}</option>`; }).join("");
@@ -5024,18 +5025,22 @@ async function requestCheck(encounter, type, selectedActorId = null, selectedNpc
   } else {
     const knownSkills = type === "influence"
       ? knownConfiguredSkills(actor, npc.influence, npc, "known")
-      : isChase || isInfiltration
+      : isChase
         ? knownConfiguredSkills(actor, npc.influence, npc, "known", { allowShipGunnery: true })
         : availableSkillsForActor(actor, npc.influence, npc);
     // A listed check is the obvious route, but a trained character should be
     // able to pitch a sensible approach the GM did not configure in advance.
     // The GM decides whether that proposal is valid during adjudication.
-    const attempts = speculativeAttemptSkills(actor, npc, knownSkills);
+    attempts = isInfiltration
+      ? [...actorSkillChoices(actor), ...[perceptionChoice(actor)].filter(Boolean)]
+        .filter((skill) => (skill.slug !== "esoteric-lore" || esotericLoreState(actor, npc)) && !knownSkills.some((known) => known.slug === skill.slug))
+        .sort((a, b) => a.label.localeCompare(b.label))
+      : speculativeAttemptSkills(actor, npc, knownSkills);
     selectableSkills = knownSkills;
     if (!knownSkills.length && !attempts.length) return ui.notifications.warn(`${actor.name} has no trained ${isResearch ? "Research" : (isChase || isInfiltration) ? "Overcome" : isSkill ? "Skill Encounter" : "Influence"} checks.`);
     const knownOptions = knownSkills.map((skill) => { const mod = actorStatisticModifier(actor, skill); return `<option value="configured:${skill.id}">${esc(skill.label)}${mod === null ? "" : ` (${signed(mod)})`}</option>`; }).join("");
     const attemptOptions = attempts.map((skill) => { const mod = actorStatisticModifier(actor, skill); return `<option value="actor:${esc(skill.slug)}">${esc(skill.label)}${mod === null ? "" : ` (${signed(mod)})`}</option>`; }).join("");
-    options = `${knownOptions}${knownOptions && attemptOptions ? '<option disabled>──────────</option>' : ""}${attemptOptions}`;
+    options = `${knownOptions}${knownOptions && attemptOptions ? `<option disabled>────────── Other ${isInfiltration ? "skills" : "trained skills"} ──────────</option>` : ""}${attemptOptions}`;
   }
   new DialogV2({
     window: { title: `Make a Check: ${npcName}` },
@@ -5043,7 +5048,7 @@ async function requestCheck(encounter, type, selectedActorId = null, selectedNpc
     buttons: [{ action: "request", default: true, icon: "fas fa-paper-plane", label: "Request Check", callback: (_event, button) => {
       const selection = String(button.form.elements.skill.value);
       const [source, value] = selection.split(":");
-      const actorChoice = source === "actor" ? trainedAttemptSkills(actor, npc).find((skill) => skill.slug === value) : null;
+      const actorChoice = source === "actor" ? attempts.find((skill) => skill.slug === value) : null;
       const configuredChoice = source === "configured" ? selectableSkills.find((skill) => skill.id === value) : null;
       const anyLore = isAnyLoreSkill(configuredChoice);
       const payload = { action: "check-request", encounterId: encounter.id, npcId: npc.id, requesterId: game.user.id, actorId: actor.id, type,

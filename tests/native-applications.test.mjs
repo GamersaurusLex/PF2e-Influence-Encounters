@@ -204,7 +204,7 @@ test("personal best Influence discoveries identify the acting PC for the table",
 });
 
 test("creative approaches and recovery controls use the shared check pipeline", () => {
-  assert.match(source, /const attempts = speculativeAttemptSkills\(actor, npc, knownSkills\);/);
+  assert.match(source, /speculativeAttemptSkills\(actor, npc, knownSkills\)/);
   assert.match(source, /if \(!skill && request\.proposed\) \{/,
     "every ordinary encounter type creates a GM-adjudicable fallback for an unlisted proposed skill");
   assert.match(source, /invalidAttempt: true/,
@@ -237,6 +237,25 @@ test("creative approaches and recovery controls use the shared check pipeline", 
   const executeStarship = between("async function executeStarshipCheck", "async function executeCheck");
   assert.match(executeStarship, /messageMode:\s*["']public["']/,
     "directly resolved starship checks remain public");
+});
+
+test("infiltration lists configured checks before alternate skills even when not marked known", async () => {
+  let dialog;
+  class DialogV2 { constructor(options) { dialog = options; } render() {} }
+  const requestCheck = new Function("DialogV2", "manualEncounterMode", "game", "canvas", "encounterParticipants", "canUserControlActor", "availableSkillsForActor", "knownConfiguredSkills", "speculativeAttemptSkills", "actorStatisticModifier", "targetDisplayName", "esc", "signed", "actorSkillChoices", "perceptionChoice", "esotericLoreState", "isAnyLoreSkill", "receiveCheckRequest", "SOCKET", `${between("async function requestCheck(", "async function openGMTestPlayerCheck(")}\nreturn requestCheck;`);
+  const actor = { id: "pc", name: "PC" };
+  const listed = [{ id: "society-id", slug: "society", label: "Society", known: false }, { id: "will-id", slug: "will", label: "Will", known: false }];
+  const npc = { id: "obstacle", name: "Obstacle", influence: listed };
+  const encounter = { id: "encounter", subsystemType: "infiltration", npcs: [npc] };
+  const sent = [];
+  const run = requestCheck(DialogV2, () => false, { user: { id: "player", isGM: false }, actors: { get: () => actor }, socket: { emit: (_name, payload) => sent.push(payload) } }, { tokens: { controlled: [] } }, () => [actor], () => true, (_a, skills) => skills, () => [], () => [], () => 5, n => n.name, s => s, n => `+${n}`, () => [{ slug: "acrobatics", label: "Acrobatics", rank: 0 }], () => null, () => null, () => false, () => {}, "module.influence-encounters");
+  await run(encounter, "infiltration", actor.id, npc.id);
+  assert.ok(dialog.content.indexOf("configured:society-id") < dialog.content.indexOf("Other skills"));
+  assert.ok(dialog.content.indexOf("configured:will-id") < dialog.content.indexOf("Other skills"));
+  assert.ok(dialog.content.indexOf("actor:acrobatics") > dialog.content.indexOf("Other skills"));
+  dialog.buttons[0].callback(null, { form: { elements: { skill: { value: "actor:acrobatics" } } } });
+  assert.equal(sent[0].proposed, true);
+  assert.equal(sent[0].skillSlug, "acrobatics");
 });
 
 test("Scene Carousel presentation uses its public API and keeps the cinematic fallback", async () => {
