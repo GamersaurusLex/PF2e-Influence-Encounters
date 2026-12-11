@@ -828,6 +828,26 @@ function isGeneratedPlaceholderNpc(encounter, npc) {
     && matchesLegacyDiscovery;
 }
 
+function migrateEvacuationDisaster(encounter, infiltration) {
+  // Upgrade the original evacuation import's identical single-use Disaster cues.
+  const disasterCues = infiltration.complications.filter((c) => /^Disaster! — cue \d\d$/.test(c.name) && c.trigger === "manual" && c.resolution === "narrative");
+  if (disasterCues.length === 20 && new Set(disasterCues.map((c) => c.description)).size === 1 && disasterCues.every((c) => !c.runtimeObstacleId)) {
+    const disaster = disasterCues[0];
+    disaster.name = "Disaster!";
+    disaster.trigger = "awareness";
+    disaster.repeatInterval = 5;
+    disaster.description = disaster.description.replace("These cue cards are GM-manual so the avalanche exception and immediate complication timing stay correct.", "Disaster triggers automatically when Awareness crosses each multiple of 5; the GM may also trigger it manually.");
+    disaster.triggered = false;
+    disaster.resolved = false;
+    infiltration.awareness.uncapped = true;
+    const redundant = new Set(disasterCues.slice(1).map((c) => c.id));
+    infiltration.complications = infiltration.complications.filter((c) => !redundant.has(c.id));
+    infiltration.awareness.thresholds = infiltration.awareness.thresholds.filter((t) => !/^Disaster at \d+ Awareness — GM reminder$/.test(t.label));
+    const avalanche = indexedArray(encounter.npcs).find((n) => n.id === "bef5a53947ac42c5" && n.name === "Recent Avalanche");
+    if (avalanche) avalanche.infiltrationCriticalFailureAwareness = 1;
+  }
+}
+
 function normalizeEncounterCollections(encounter) {
   // Encounters saved before lifecycle states were introduced still retain their
   // active-id setting. Infer the missing state so their player actions and
@@ -926,6 +946,7 @@ function normalizeEncounterCollections(encounter) {
       id: complication.id || randomID(), name: String(complication.name || `Complication ${index + 1}`), description: String(complication.description || ""), image: String(complication.image || ""),
       trigger: ["awareness", "criticalFailure", "manual"].includes(complication.trigger) ? complication.trigger : "manual",
       awarenessPoints: Math.max(0, Number(complication.awarenessPoints) || 0), scope: ["party", "triggering", "triggering-pc", "assign-one-pc"].includes(complication.scope) ? complication.scope : "party",
+      repeatInterval: complication.resolution === "narrative" ? Math.max(0, Math.floor(Number(complication.repeatInterval) || 0)) : 0,
       resolution: complication.resolution === "narrative" ? "narrative" : "blocking", points: Math.max(1, Number(complication.points) || 1),
       checks: indexedArray(complication.checks).map((check) => ({
         id: check.id || randomID(), slug: skillSlug(check.slug || check.label), label: String(check.label || ""), description: String(check.description || ""),
@@ -934,6 +955,7 @@ function normalizeEncounterCollections(encounter) {
       })), triggered: !!complication.triggered, resolved: !!complication.resolved,
       runtimeObstacleId: String(complication.runtimeObstacleId || ""), assignedActorId: String(complication.assignedActorId || "")
     }));
+    migrateEvacuationDisaster(encounter, infiltration);
     infiltration.advanceWorldTime = !!infiltration.advanceWorldTime;
     infiltration.roundDurationMinutes = Math.max(1, Number(infiltration.roundDurationMinutes) || 10);
     infiltration.outcome = ["success", "victory", "failure"].includes(infiltration.outcome) ? infiltration.outcome : "";
@@ -2752,12 +2774,13 @@ class InfluenceTracker extends HandlebarsApplicationMixin(ApplicationV2) {
         snapshot(encounter, "Finish infiltration round");
         const infiltration = encounter.infiltration;
         const gainedAwareness = Math.max(0, Number(infiltration.awareness.endRoundIncrease) || 0);
-        infiltration.awareness.points = Math.min(infiltration.awareness.maximum, infiltration.awareness.points + gainedAwareness);
+        const previousAwareness = infiltration.awareness.points;
+        infiltration.awareness.points = Math.min(infiltration.awareness.uncapped ? Infinity : infiltration.awareness.maximum, infiltration.awareness.points + gainedAwareness);
         encounter.currentRound += 1;
         encounter.actorsActed = {};
         const triggered = infiltration.awareness.thresholds.filter((threshold) => !threshold.triggered && infiltration.awareness.points >= threshold.points);
         triggered.forEach((threshold) => { threshold.triggered = true; });
-        await triggerInfiltrationComplications(encounter, { awareness: true });
+        await triggerInfiltrationComplications(encounter, { awareness: true, previousAwareness });
         if (infiltration.advanceWorldTime) {
           try { await game.time.advance(infiltration.roundDurationMinutes * 60); }
           catch (error) { console.error(`${MODULE_ID} | Could not advance campaign time`, error); ui.notifications.error("Foundry could not advance the campaign clock."); }
@@ -4686,6 +4709,7 @@ class EncounterEditor extends HandlebarsApplicationMixin(ApplicationV2) {
       this.encounter.progressClock.enabled = this.element.querySelector('[name="progressClock.enabled"]')?.checked ?? false;
       if (this.encounter.subsystemType === "infiltration") {
         this.encounter.infiltration.awareness.clock.enabled = this.element.querySelector('[name="infiltration.awareness.clock.enabled"]')?.checked ?? false;
+        this.encounter.infiltration.awareness.uncapped = this.element.querySelector('[name="infiltration.awareness.uncapped"]')?.checked ?? false;
         this.encounter.infiltration.advanceWorldTime = this.element.querySelector('[name="infiltration.advanceWorldTime"]')?.checked ?? false;
         this.encounter.infiltration.hideFutureObstacles = this.element.querySelector('[name="infiltration.hideFutureObstacles"]')?.checked ?? true;
       }
@@ -5970,9 +5994,23 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
     });
   }
   if (!roll) return;
-  const degree = skill.invalidInfluence || (skill.invalidAttempt && request.type !== "discovery")
+  let degree = skill.invalidInfluence || (skill.invalidAttempt && request.type !== "discovery")
     ? 1
     : Number(roll.degreeOfSuccess ?? roll.options?.degreeOfSuccess);
+  const originalDegree = degree;
+  let edgeOwner = "";
+  if (request.type === "infiltration" && degree <= 1 && !roll.correction) {
+    const available = [
+      ...(Number(encounter.infiltration.edgePoints.party) > 0 ? [["party", "Party Edge Points"]] : []),
+      ...encounterParticipants(encounter).filter((pc) => Number(encounter.infiltration.edgePoints.byActor?.[pc.id]) > 0)
+        .map((pc) => [pc.id, participantDisplayName(encounter, pc)])
+    ];
+    if (available.length) {
+      const choice = await promptSelect(`Spend an Edge Point on ${actorName}'s ${degree === 0 ? "critical failure" : "failure"}?`, [["none", "Keep the failure"], ...available], "Apply Result");
+      if (!choice) return;
+      if (choice !== "none") { edgeOwner = choice; degree = 2; }
+    }
+  }
   const outcome = ["Critical Failure", "Failure", "Success", "Critical Success"][degree] ?? "Unknown";
   const outcomeClass = ["critical-failure", "failure", "success", "critical-success"][degree] ?? "unknown";
   const points = request.type === "research"
@@ -5988,6 +6026,8 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
     ? npc.thresholds.filter((threshold) => threshold.points > previousPoints && threshold.points <= previousPoints + points)
     : [];
   const correctionSnapshot = snapshot(encounter, `${actorName} → ${npcName}: ${skill.label}`, { kind: "check" });
+  if (edgeOwner === "party") encounter.infiltration.edgePoints.party -= 1;
+  else if (edgeOwner) encounter.infiltration.edgePoints.byActor[edgeOwner] -= 1;
   encounter.checkLog ??= [];
   const logEntry = { id: randomID(), actorId: actor.id, actorName, npcId: npc.id, npcName, type: request.type, degree,
     skillLabel: skill.label,
@@ -6000,6 +6040,8 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
           : outcome,
     phase: encounter.currentPhase, timestamp: Date.now(), detailLabel: "", details: [] };
   logEntry.correctionSnapshotId = correctionSnapshot.id;
+  if (request.type === "infiltration") logEntry.edgeDecisionFinalized = true;
+  if (edgeOwner) { logEntry.edgePointSpent = edgeOwner; logEntry.originalDegree = originalDegree; }
   logEntry.correctionRequestId = request.id;
   if (roll.correction) logEntry.correctedFrom = roll.correction;
   encounter.checkLog.push(logEntry);
@@ -6060,17 +6102,20 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
     if (npc.infiltrationScope === "individual") {
       npc.infiltrationPointsByActor[actor.id] = Math.max(0, Math.min(npc.maximumPoints, previousPoints + points));
     } else npc.points = Math.max(0, Math.min(npc.maximumPoints, previousPoints + points));
-    if (failed) infiltration.awareness.points = Math.min(infiltration.awareness.maximum, infiltration.awareness.points + (degree === 0 ? 2 : 1));
+    const previousAwareness = infiltration.awareness.points;
+    const gainedAwareness = failed ? (degree === 0 ? Math.max(0, Number(npc.infiltrationCriticalFailureAwareness ?? 2)) : 1) : 0;
+    if (failed) infiltration.awareness.points = Math.min(infiltration.awareness.uncapped ? Infinity : infiltration.awareness.maximum, infiltration.awareness.points + gainedAwareness);
     infiltrationObstacleCompleted = infiltrationObstacleComplete(npc, actor.id);
     const objective = infiltrationObjective(encounter, npc.infiltrationObjectiveId);
     infiltrationObjectiveCompleted = infiltrationObjectiveComplete(encounter, objective, actor.id);
     logEntry.detailLabel = "Infiltration Progress";
     logEntry.details = [
       `${signed(points)} Infiltration Point${Math.abs(points) === 1 ? "" : "s"} on ${npcName}.`,
-      ...(failed ? [`+${degree === 0 ? 2 : 1} Awareness Point${degree === 0 ? "s" : ""}.`] : []),
+      ...(failed ? [`+${gainedAwareness} Awareness Point${gainedAwareness === 1 ? "" : "s"}.`] : []),
+      ...(edgeOwner ? [`Edge Point spent by ${edgeOwner === "party" ? "the party" : participantDisplayName(encounter, game.actors.get(edgeOwner))}; failure changed to success.`] : []),
       ...(infiltrationObstacleCompleted ? [`Obstacle overcome.${infiltrationObjectiveCompleted ? ` Objective complete: ${objective?.name ?? "Current objective"}.` : ""}`] : [])
     ];
-    await triggerInfiltrationComplications(encounter, { actorId: actor.id, criticalFailure: degree === 0, awareness: failed });
+    await triggerInfiltrationComplications(encounter, { actorId: actor.id, criticalFailure: degree === 0, awareness: failed, previousAwareness });
     if (npc.infiltrationComplicationId && infiltrationObstacleCompleted) {
       const complication = infiltration.complications.find((entry) => entry.id === npc.infiltrationComplicationId);
       if (complication) complication.resolved = true;
@@ -6131,7 +6176,7 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
       : request.type === "skill"
         ? `${signed((individualSkillScoring ? skillActorPoints(encounter, actor.id) : encounter.skillPoints) - previousPoints)} Skill Point${Math.abs((individualSkillScoring ? skillActorPoints(encounter, actor.id) : encounter.skillPoints) - previousPoints) === 1 ? "" : "s"}`
         : request.type === "infiltration"
-          ? `${signed(infiltrationProgress(npc, actor.id) - previousPoints)} Infiltration Point${Math.abs(infiltrationProgress(npc, actor.id) - previousPoints) === 1 ? "" : "s"}${degree <= 1 ? ` · Awareness ${infiltration.awareness.points} / ${infiltration.awareness.maximum}` : ""}`
+          ? `${signed(infiltrationProgress(npc, actor.id) - previousPoints)} Infiltration Point${Math.abs(infiltrationProgress(npc, actor.id) - previousPoints) === 1 ? "" : "s"}${degree <= 1 ? ` · Awareness ${infiltration.awareness.points}${infiltration.awareness.uncapped ? "" : ` / ${infiltration.awareness.maximum}`}` : ""}`
         : `${signed(points)} Influence Point${Math.abs(points) === 1 ? "" : "s"}`;
   // Discovery successes need the same public outcome confirmation as any
   // other check. The subsequent discovery cards explain *what* was learned;
@@ -6141,7 +6186,7 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
     const resultTitle = request.type === "discovery" ? `Discovery: ${esc(npcName)}` : `${esc(encounter.name)} — ${esc(npcName)}`;
     const actionLine = request.type === "discovery"
       ? `${esc(actorName)} used ${esc(skill.label)}.`
-      : `${esc(actorName)} used ${esc(skill.label)}.${breakdown ? ` Modifiers: ${breakdown}.` : ""}`;
+      : `${esc(actorName)} used ${esc(skill.label)}.${breakdown ? ` Modifiers: ${breakdown}.` : ""}${edgeOwner ? ` An Edge Point changed the failure to a success.` : ""}`;
     const outcomeLabel = roll.manual ? `GM Adjudicated ${outcome}` : outcome;
     await ChatMessage.create({
       content: `<div class="influence-chat influence-result influence-outcome-${outcomeClass}"><strong>${resultTitle}</strong><p>${actionLine}</p><p><strong>${outcomeLabel} — ${resultText}</strong></p></div>`,
@@ -6390,21 +6435,27 @@ async function promptSelect(title, options, confirmLabel = "Reveal") {
   return result === false ? null : result;
 }
 
-async function triggerInfiltrationComplications(encounter, { actorId = "", criticalFailure = false, awareness = false, manual = false } = {}) {
+async function triggerInfiltrationComplications(encounter, { actorId = "", criticalFailure = false, awareness = false, manual = false, previousAwareness = 0 } = {}) {
   const infiltration = encounter.infiltration;
-  let candidates = infiltration.complications.filter((complication) => !complication.triggered && (
-    manual ? complication.trigger === "manual"
-      : criticalFailure ? complication.trigger === "criticalFailure"
-        : awareness && complication.trigger === "awareness" && infiltration.awareness.points >= complication.awarenessPoints
-  ));
+  let candidates = infiltration.complications.flatMap((complication) => {
+    const interval = Number(complication.repeatInterval) || 0;
+    if (manual || (complication.triggered && !interval)) return [];
+    if (criticalFailure && complication.trigger === "criticalFailure") return [complication];
+    if (!awareness || complication.trigger !== "awareness") return [];
+    if (interval) {
+      const crossings = Math.max(0, Math.floor(infiltration.awareness.points / interval) - Math.floor(previousAwareness / interval));
+      return Array.from({ length: crossings }, () => complication);
+    }
+    return infiltration.awareness.points >= complication.awarenessPoints ? [complication] : [];
+  });
   if (manual) {
-    const options = infiltration.complications.filter((complication) => !complication.triggered).map((complication) => [complication.id, complication.name]);
+    const options = infiltration.complications.filter((complication) => !complication.triggered || complication.repeatInterval > 0).map((complication) => [complication.id, complication.name]);
     if (!options.length) return ui.notifications.info("All configured complications have already been triggered.");
     const selected = await promptSelect("Trigger Complication", options, "Trigger");
     candidates = selected ? infiltration.complications.filter((complication) => complication.id === selected) : [];
   }
   for (const complication of candidates) {
-    complication.triggered = true;
+    if (!complication.repeatInterval) complication.triggered = true;
     let assignedActorId = actorId;
     if (complication.scope !== "triggering") {
       const options = encounterParticipants(encounter).map((actor) => [actor.id, participantDisplayName(encounter, actor)]);
@@ -6457,7 +6508,10 @@ async function adjustInfiltrationResource(encounterId) {
   const value = await promptNumber(`Set ${options.find(([id]) => id === resource)?.[1] ?? "Resource"}`, current);
   if (value === null) return;
   snapshot(encounter, "Adjust Infiltration Resource");
-  if (resource === "awareness") encounter.infiltration.awareness.points = Math.min(encounter.infiltration.awareness.maximum, Math.max(0, value));
+  if (resource === "awareness") {
+    encounter.infiltration.awareness.points = Math.min(encounter.infiltration.awareness.uncapped ? Infinity : encounter.infiltration.awareness.maximum, Math.max(0, value));
+    await triggerInfiltrationComplications(encounter, { awareness: true, previousAwareness: current });
+  }
   else if (resource === "party") encounter.infiltration.edgePoints.party = Math.max(0, value);
   else encounter.infiltration.edgePoints.byActor[resource] = Math.max(0, value);
   await Store.save(encounter);
@@ -6469,7 +6523,7 @@ async function spendInfiltrationEdgePoint(encounterId) {
   if (!game.user.isGM) return;
   const encounter = Store.get(encounterId);
   if (!encounter || encounter.subsystemType !== "infiltration" || encounter.status !== "active") return;
-  const eligible = encounter.checkLog.filter((entry) => entry.type === "infiltration" && [0, 1].includes(Number(entry.degree)) && !entry.edgePointSpent);
+  const eligible = encounter.checkLog.filter((entry) => entry.type === "infiltration" && [0, 1].includes(Number(entry.degree)) && !entry.edgePointSpent && !entry.edgeDecisionFinalized);
   if (!eligible.length) return ui.notifications.info("There are no unresolved failed Infiltration checks that can be converted with an Edge Point.");
   const participants = encounterParticipants(encounter);
   const ownerOptions = [

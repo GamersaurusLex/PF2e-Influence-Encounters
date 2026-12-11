@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.45 — 2026-12-11
+
+- Support recurring narrative complications when Awareness crosses a configured interval, including immediate check and manual adjustments.
+- Ask about Edge before finalizing a failed infiltration check and migrate the evacuation encounter's duplicate Disaster cues to one recurring complication.
+- Apply the evacuation avalanche's special critical-failure Awareness increase.
+
 ## 0.8.44 — 2026-12-11
 
 - Keep infiltration obstacle GM notes and requirements out of player views; show editable player guidance alongside Overcome checks.

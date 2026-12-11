@@ -269,6 +269,63 @@ test("infiltration player presentation excludes GM obstacle notes and supports c
   assert.match(source, /isInfiltration && game\.user\.isGM\)\) && npc\.requirements/);
 });
 
+test("repeatable awareness complications fire once per crossed interval", async () => {
+  const messages = [];
+  const trigger = new Function("ChatMessage", "CONST", "esc", "promptSelect", "ui", `${between("async function triggerInfiltrationComplications(", "async function adjustInfiltrationResource(")}\nreturn triggerInfiltrationComplications;`)(
+    { create: async data => messages.push(data), getWhisperRecipients: () => [] }, { CHAT_MESSAGE_STYLES: { OOC: 0 } }, value => value, async () => "disaster", { notifications: { info() {} } });
+  const disaster = { id: "disaster", name: "Disaster", description: "Resolve", trigger: "awareness", repeatInterval: 5, scope: "triggering", resolution: "narrative", triggered: false };
+  const encounter = { infiltration: { awareness: { points: 6 }, complications: [disaster] } };
+  await trigger(encounter, { awareness: true, previousAwareness: 4 });
+  assert.equal(messages.length, 1);
+  assert.equal(disaster.triggered, false);
+  encounter.infiltration.awareness.points = 16;
+  await trigger(encounter, { awareness: true, previousAwareness: 6, criticalFailure: true });
+  assert.equal(messages.length, 3);
+  await trigger(encounter, { awareness: true, previousAwareness: 16 });
+  assert.equal(messages.length, 3);
+  await trigger(encounter, { manual: true });
+  assert.equal(messages.length, 4);
+});
+
+test("legacy evacuation cues migrate without resetting encounter progress", () => {
+  const migrate = new Function("indexedArray", `${between("function migrateEvacuationDisaster(", "function normalizeEncounterCollections(")}\nreturn migrateEvacuationDisaster;`)(value => Array.isArray(value) ? value : Object.values(value ?? {}));
+  const avalanche = { id: "bef5a53947ac42c5", name: "Recent Avalanche", points: 1 };
+  const infiltration = { awareness: { points: 12, thresholds: Array.from({length: 20}, (_, i) => ({ label: `Disaster at ${(i + 1) * 5} Awareness — GM reminder` })) }, complications: Array.from({length: 20}, (_, i) => ({ id: String(i), name: `Disaster! — cue ${String(i + 1).padStart(2, "0")}`, trigger: "manual", resolution: "narrative", description: "same", triggered: i < 2 })) };
+  migrate({ npcs: [avalanche] }, infiltration);
+  assert.equal(infiltration.awareness.points, 12);
+  assert.equal(infiltration.complications.length, 1);
+  assert.equal(infiltration.complications[0].repeatInterval, 5);
+  assert.equal(infiltration.complications[0].trigger, "awareness");
+  assert.equal(infiltration.awareness.thresholds.length, 0);
+  assert.equal(avalanche.points, 1);
+  assert.equal(avalanche.infiltrationCriticalFailureAwareness, 1);
+  migrate({ npcs: [avalanche] }, infiltration);
+  assert.equal(infiltration.complications.length, 1);
+});
+
+test("infiltration decides Edge before recording the result and triggering complications", () => {
+  const execution = between("async function executeCheck(", "async function resolveDiscovery(");
+  assert.ok(execution.indexOf('choice = await promptSelect(`Spend an Edge Point') < execution.indexOf("const correctionSnapshot = snapshot("));
+  assert.ok(execution.indexOf('if (choice !== "none") { edgeOwner = choice; degree = 2; }') < execution.indexOf('const outcome = ["Critical Failure"'));
+  assert.match(execution, /npc\.infiltrationCriticalFailureAwareness \?\? 2/);
+  assert.match(execution, /logEntry\.edgeDecisionFinalized = true/);
+});
+
+test("Edge choice changes the final degree before any state is applied", async () => {
+  const prefix = between("async function executeCheck(", "  const outcome = [\"Critical Failure\"");
+  const make = new Function("Store", "participantDisplayName", "targetDisplayName", "encounterParticipants", "promptSelect", "esc", `${prefix}\nreturn { degree, edgeOwner }; }\nreturn executeCheck;`);
+  const actor = { id: "pc", name: "PC" };
+  const encounter = { id: "enc", activeEffects: [], npcs: [{ id: "obs", name: "Obstacle", influence: [{ id: "skill", slug: "survival", dc: 30 }] }], infiltration: { edgePoints: { party: 1, byActor: {} } } };
+  const request = { type: "infiltration", npcId: "obs", skillId: "skill" };
+  for (const [selection, expected] of [["party", 2], ["none", 1]]) {
+    const run = make({ get: () => encounter }, (_e, a) => a.name, n => n.name, () => [actor], async () => selection, x => x);
+    const result = await run(encounter, request, actor, encounter.npcs[0].influence[0], [], 0, { degreeOfSuccess: 1 });
+    assert.equal(result.degree, expected);
+    assert.equal(result.edgeOwner, selection === "party" ? "party" : "");
+    assert.equal(encounter.infiltration.edgePoints.party, 1);
+  }
+});
+
 test("Scene Carousel presentation uses its public API and keeps the cinematic fallback", async () => {
   const editor = await readFile(new URL("../templates/editor.hbs", import.meta.url), "utf8");
   assert.match(source, /function sceneCarouselApi\(\)/);
