@@ -5044,7 +5044,7 @@ async function requestCheck(encounter, type, selectedActorId = null, selectedNpc
   }
   new DialogV2({
     window: { title: `Make a Check: ${npcName}` },
-    content: `<div><p>${isResearch ? "Source" : isInfiltration ? "Obstacle" : "Target"}: <strong>${esc(npcName)}</strong></p>${(isResearch || isInfiltration) && npc.requirements ? `<p class="hint"><strong>Requirements:</strong> ${esc(npc.requirements)}</p>` : ""}<div class="form-group"><label>Skill</label><select name="skill">${options}</select></div></div>`,
+    content: `<div><p>${isResearch ? "Source" : isInfiltration ? "Obstacle" : "Target"}: <strong>${esc(npcName)}</strong></p>${(isResearch || (isInfiltration && game.user.isGM)) && npc.requirements ? `<p class="hint"><strong>Requirements:</strong> ${esc(npc.requirements)}</p>` : ""}<div class="form-group"><label>Skill</label><select name="skill">${options}</select></div></div>`,
     buttons: [{ action: "request", default: true, icon: "fas fa-paper-plane", label: "Request Check", callback: (_event, button) => {
       const selection = String(button.form.elements.skill.value);
       const [source, value] = selection.split(":");

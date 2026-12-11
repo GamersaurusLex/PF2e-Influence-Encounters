@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.44 — 2026-12-11
+
+- Keep infiltration obstacle GM notes and requirements out of player views; show editable player guidance alongside Overcome checks.
+
 ## 0.8.43 — 2026-12-11
 
 - Show listed infiltration obstacle checks before other skills, while retaining GM approval for proposed approaches.

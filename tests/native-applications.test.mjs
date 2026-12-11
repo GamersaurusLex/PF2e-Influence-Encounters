@@ -258,6 +258,17 @@ test("infiltration lists configured checks before alternate skills even when not
   assert.equal(sent[0].skillSlug, "acrobatics");
 });
 
+test("infiltration player presentation excludes GM obstacle notes and supports check guidance", async () => {
+  const tracker = await readFile(new URL("../templates/tracker.hbs", import.meta.url), "utf8");
+  const editor = await readFile(new URL("../templates/editor.hbs", import.meta.url), "utf8");
+  const profile = tracker.split("{{#if isInfiltration}}{{#if isGM}}{{#if activeNpc.background}}")[1].split("{{else}}{{#if isSkill}}")[0];
+  assert.match(profile, /\{\{activeNpc\.background\}\}<\/p>\{\{\/if\}\}\{\{\/if\}\}/);
+  assert.match(profile, /\{\{#each overcomeChecks\}\}.*\{\{dcText\}\}.*\{\{label\}\}.*\{\{description\}\}/);
+  assert.match(profile, /\{\{#if isGM\}\}\{\{#if activeNpc\.requirements\}\}/);
+  assert.match(editor, /\{\{#if @root\.isInfiltration\}\}<label class="skill-guidance-field">/);
+  assert.match(source, /isInfiltration && game\.user\.isGM\)\) && npc\.requirements/);
+});
+
 test("Scene Carousel presentation uses its public API and keeps the cinematic fallback", async () => {
   const editor = await readFile(new URL("../templates/editor.hbs", import.meta.url), "utf8");
   assert.match(source, /function sceneCarouselApi\(\)/);
