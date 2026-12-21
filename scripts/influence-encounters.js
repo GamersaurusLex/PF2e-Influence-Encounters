@@ -2952,7 +2952,7 @@ class InfluenceTracker extends HandlebarsApplicationMixin(ApplicationV2) {
     } else if (action === "resolve-pending-discovery") {
       const pending = encounter.pendingDiscoveries.find((entry) => entry.id === target.dataset.id);
       if (!pending) return ui.notifications.info("That Discovery has already been resolved.");
-      const selections = await collectDiscoveryChoices(pending.choices, pending.actorId);
+      const selections = await collectDiscoveryChoices(pending.choices, pending.actorId, { encounterId: encounter.id, logEntryId: pending.logEntryId, userId: pending.userId });
       if (!selections.length) return;
       await resolveDiscovery(encounter.id, pending.userId, selections, pending.logEntryId);
       return this.render({ force: false });
@@ -6052,9 +6052,12 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
     logEntry.details.push(`Revealed Discovery Skill — ${skill.label}.`);
   }
   if (request.type === "influence" && !skill.invalidInfluence && degree >= 2) skill.known = true;
-  if (request.type === "discovery" && !skill.invalidDiscovery && degree >= 2) {
+  const discoveryCount = request.type === "discovery" && !skill.invalidDiscovery && degree >= 2
+    ? Math.min(degree === 3 ? 2 : 1, discoveryItems(encounter, npc, actor, encounter.discoveries?.[request.requesterId]?.npcs?.[npc.id]).length)
+    : 0;
+  if (discoveryCount) {
     encounter.pendingDiscoveries ??= [];
-    encounter.pendingDiscoveries.push({ id: randomID(), logEntryId: logEntry.id, userId: request.requesterId, actorId: actor.id, npcId: npc.id, choices: degree === 3 ? 2 : 1 });
+    encounter.pendingDiscoveries.push({ id: randomID(), logEntryId: logEntry.id, userId: request.requesterId, actorId: actor.id, npcId: npc.id, choices: discoveryCount });
   }
   if (request.type === "influence") npc.points = Math.max(0, npc.points + points);
   let skillWonNow = false;
@@ -6166,7 +6169,7 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
   await Store.save(encounter);
   game.socket.emit(SOCKET, { action: "refresh" });
   const resultText = request.type === "discovery"
-    ? "Discovery checks do not award Influence Points."
+    ? discoveryResultText(degree, discoveryCount)
     : request.type === "research"
       ? `${signed(encounter.researchPoints - previousPoints)} Research Point${Math.abs(encounter.researchPoints - previousPoints) === 1 ? "" : "s"}`
       : request.type === "chase"
@@ -6189,7 +6192,7 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
       : `${esc(actorName)} used ${esc(skill.label)}.${breakdown ? ` Modifiers: ${breakdown}.` : ""}${edgeOwner ? ` An Edge Point changed the failure to a success.` : ""}`;
     const outcomeLabel = roll.manual ? `GM Adjudicated ${outcome}` : outcome;
     await ChatMessage.create({
-      content: `<div class="influence-chat influence-result influence-outcome-${outcomeClass}"><strong>${resultTitle}</strong><p>${actionLine}</p><p><strong>${outcomeLabel} — ${resultText}</strong></p></div>`,
+      content: `<div class="influence-chat influence-result influence-outcome-${outcomeClass}"><strong>${resultTitle}</strong><p>${actionLine}</p><p><strong>${request.type === "discovery" ? resultText : `${outcomeLabel} — ${resultText}`}</strong></p></div>`,
       style: CONST.CHAT_MESSAGE_STYLES.OOC,
       flags: { [MODULE_ID]: { messageKind: "result" } }
     });
@@ -6248,7 +6251,7 @@ async function executeCheck(encounter, request, actor, skill, selected, dcAdjust
   if (request.type === "discovery" && (skill.invalidDiscovery || degree < 2)) {
     await ChatMessage.create({ content: `<div class="influence-chat influence-result influence-outcome-failure influence-discovery-failure"><strong>Discovery</strong><p>${esc(actorName)} failed to learn anything new about ${esc(npcName)}.</p></div>`, flags: { [MODULE_ID]: { messageKind: "result" } } });
   }
-  if (request.type === "discovery" && !skill.invalidDiscovery && degree >= 2) await offerDiscovery(encounter, request.requesterId, degree === 3 ? 2 : 1, logEntry.id, actor.id);
+  if (discoveryCount) await offerDiscovery(encounter, request.requesterId, discoveryCount, logEntry.id, actor.id);
   await maybePromptRoundAdvance(Store.get(encounter.id));
   tracker.render({ force: false });
 }
@@ -6259,6 +6262,14 @@ async function offerDiscovery(encounter, userId, choices, logEntryId, actorId) {
     return resolveDiscovery(encounter.id, userId, selections, logEntryId);
   }
   game.socket.emit(SOCKET, { action: "discovery-offer", encounterId: encounter.id, userId, choices, logEntryId, actorId });
+}
+
+function discoveryResultText(degree, count) {
+  if (!count) return `${degree === 3 ? "Critical Success" : "Success"} — All available information about this NPC has already been revealed.`;
+  if (degree === 3 && count === 1) return "Critical Success — Only one piece of information remains. Use the pop-up to reveal it.";
+  return degree === 3
+    ? "Critical Success reveals two pieces of information about this NPC. Use the pop-up to choose the two pieces of information to reveal."
+    : "Success reveals one piece of information about this NPC. Use the pop-up to choose which information to reveal.";
 }
 
 function discoveryRevealState(record, { create = false } = {}) {
@@ -6295,50 +6306,92 @@ function bestPartyLoreSkills(encounter, npc) {
   return Number.isFinite(bestScore) ? candidates.filter((candidate) => candidate.score === bestScore) : [];
 }
 
-function discoveryChoiceOptions(encounter, npc, actor, record, selections = []) {
+function discoveryChoiceOptions(encounter, npc, actor, record) {
   const reveals = discoveryRevealState(record);
-  const selected = new Set(selections.map((selection) => selection.choice));
-  const selectedSkills = new Set(selections.filter((selection) => selection.choice === "skill").map((selection) => selection.named));
   const secret = npc?.discovery?.find((skill) => skill.secret);
   const nonLore = (npc?.influence ?? []).filter((skill) => !skill.lore && String(skill?.slug ?? "").trim() && String(skill?.label ?? "").trim());
   const low = nonLore.toSorted((a, b) => Number(a.dc) - Number(b.dc))[0];
   const high = nonLore.toSorted((a, b) => Number(b.dc) - Number(a.dc))[0];
   const skillChoices = trainedSkillChoicesWithPerception(actor)
-    .filter((skill) => !reveals.skills?.[skill.slug] && !selectedSkills.has(skill.slug));
+    .filter((skill) => !reveals.skills?.[skill.slug]);
   const bestOptions = bestInfluenceSkillsForActor(actor, npc);
   const partyLoreOptions = bestPartyLoreSkills(encounter, npc);
   const options = [];
-  if (secret && !reveals.secret && !selected.has("secret")) options.push(["secret", "Secret Discovery skill"]);
-  if (low && !low.known && !selected.has("low")) options.push(["low", "Lowest non-Lore Influence DC"]);
-  if (high && !high.known && !selected.has("high")) options.push(["high", "Highest non-Lore Influence DC"]);
-  // A critical success can ask about two different skills.  The named-skill
-  // picker below removes only the skill already selected in this same offer.
+  if (secret && !reveals.secret) options.push(["secret", "Secret Discovery skill"]);
+  if (low && !low.known) options.push(["low", "Lowest non-Lore Influence DC"]);
+  if (high && !high.known) options.push(["high", "Highest non-Lore Influence DC"]);
   if (skillChoices.length) options.push(["skill", "Whether a specific skill is usable"]);
-  if (npc?.weakness && !reveals.weakness && !selected.has("weakness")) options.push(["weakness", "NPC weakness"]);
-  if (npc?.strength && !reveals.strength && !selected.has("strength")) options.push(["strength", "NPC strength"]);
-  if (bestOptions.length && !reveals.bestByActor?.[actor?.id] && !selected.has("my-best")) options.push(["my-best", "My best Influence option"]);
-  if (partyLoreOptions.length && !reveals.partyLore && !selected.has("party-lore")) options.push(["party-lore", "Best party Lore option"]);
+  if (npc?.weakness && !reveals.weakness) options.push(["weakness", "NPC weakness"]);
+  if (npc?.strength && !reveals.strength) options.push(["strength", "NPC strength"]);
+  if (bestOptions.length && !reveals.bestByActor?.[actor?.id]) options.push(["my-best", "My best Influence option"]);
+  if (partyLoreOptions.length && !reveals.partyLore) options.push(["party-lore", "Best party Lore option"]);
   return { options, skillChoices };
 }
 
-async function collectDiscoveryChoices(choices, actorId, { encounterId = Store.activeId(), logEntryId = "" } = {}) {
-  const selections = [];
+function discoveryItems(encounter, npc, actor, record) {
+  const { options, skillChoices } = discoveryChoiceOptions(encounter, npc, actor, record);
+  return [
+    ...options.filter(([choice]) => choice !== "skill").map(([choice, label]) => ({ choice, named: "", label })),
+    ...skillChoices.map(({ slug, label }) => ({ choice: "skill", named: slug, label }))
+  ];
+}
+
+function validDiscoverySelections(items, required, selections) {
+  if (!Array.isArray(selections) || !required || selections.length !== required) return false;
+  const available = new Set(items);
+  return selections.every(selection => available.delete(items.find(item =>
+    item.choice === selection?.choice && item.named === (selection?.named ?? ""))));
+}
+
+async function promptDiscoveryPair(name, items) {
+  const rows = items.map(({ label, choice }, index) => {
+    const heading = choice === "skill" && items[index - 1]?.choice !== "skill"
+      ? '<h4>Can I use this skill to Influence this NPC?</h4>' : "";
+    return `${heading}<label><input type="checkbox" name="discovery" value="${index}"> ${esc(label)}</label>`;
+  });
+  const selected = root => Array.from(root.querySelectorAll('input[name="discovery"]:checked'), input => {
+    const { choice, named } = items[Number(input.value)];
+    return { choice, named };
+  });
+  const result = await DialogV2.wait({
+    window: { title: `Critical Success — ${name}` }, rejectClose: false, position: { width: 450 },
+    content: `<div class="influence-discovery-picker"><p>Choose two discoveries about <strong>${esc(name)}</strong>.</p>
+      <div class="discovery-options">${rows.join("")}</div><strong aria-live="polite">0 of 2 selected</strong></div>`,
+    render: (_event, app) => {
+      const root = app.element;
+      const update = () => {
+        const count = selected(root).length;
+        root.querySelector('[aria-live="polite"]').textContent = `${count} of 2 selected`;
+        root.querySelector('button[data-action="reveal"]').disabled = count !== 2;
+        for (const input of root.querySelectorAll('input[name="discovery"]')) input.disabled = count >= 2 && !input.checked;
+      };
+      root.querySelector(".discovery-options").addEventListener("change", update);
+      update();
+    },
+    buttons: [
+      { action: "reveal", label: "Reveal both", default: true, callback: (_event, button) => selected(button.form) },
+      { action: "cancel", label: "Cancel", callback: () => [] }
+    ]
+  });
+  return validDiscoverySelections(items, 2, result) ? result : [];
+}
+
+async function collectDiscoveryChoices(choices, actorId, { encounterId = Store.activeId(), logEntryId = "", userId = game.user.id } = {}) {
   const actor = game.actors.get(actorId);
   const encounter = Store.get(encounterId);
-  const logEntry = encounter?.checkLog?.find((entry) => entry.id === logEntryId);
-  const npc = encounter?.npcs?.find((entry) => entry.id === logEntry?.npcId) ?? encounter?.npcs?.[0];
-  const record = encounter?.discoveries?.[game.user.id]?.npcs?.[npc?.id] ?? { facts: [], secretSkill: false };
-  if (!actor || !encounter || !npc) return selections;
-  for (let i = 0; i < choices; i++) {
-    const { options, skillChoices } = discoveryChoiceOptions(encounter, npc, actor, record, selections);
-    if (!options.length) break;
-    const choice = await promptSelect(`Discovery ${i + 1} of ${choices}`, options);
-    if (!choice) break;
-    const skillOptions = skillChoices.map((skill) => [skill.slug, skill.label]);
-    const named = choice === "skill" ? await promptSelect("Which trained skill do you ask about?", skillOptions, "Choose Skill") : "";
-    if (choice !== "skill" || named) selections.push({ choice, named });
-  }
-  return selections;
+  const pending = encounter?.pendingDiscoveries?.find(entry => entry.logEntryId === logEntryId && entry.userId === userId);
+  const logEntry = encounter?.checkLog?.find(entry => entry.id === logEntryId);
+  const npc = encounter?.npcs?.find(entry => entry.id === (pending?.npcId ?? logEntry?.npcId));
+  if (!actor || !npc) return [];
+  const record = encounter.discoveries?.[userId]?.npcs?.[npc.id];
+  const items = discoveryItems(encounter, npc, actor, record);
+  if (!items.length) return [];
+  if (choices === 2 && items.length >= 2) return promptDiscoveryPair(targetDisplayName(npc), items);
+  const { options, skillChoices } = discoveryChoiceOptions(encounter, npc, actor, record);
+  const choice = await promptSelect(choices === 2 ? "Discovery — One option remaining" : "Discovery", options);
+  if (!choice) return [];
+  const named = choice === "skill" ? await promptSelect("Which trained skill do you ask about?", skillChoices.map(skill => [skill.slug, skill.label]), "Choose Skill") : "";
+  return choice === "skill" && !named ? [] : [{ choice, named }];
 }
 
 async function resolveDiscovery(encounterId, userId, selections, logEntryId) {
@@ -6348,7 +6401,7 @@ async function resolveDiscovery(encounterId, userId, selections, logEntryId) {
   const logEntry = encounter.checkLog?.find((entry) => entry.id === logEntryId);
   const pending = encounter.pendingDiscoveries?.find((entry) => entry.logEntryId === logEntryId && entry.userId === userId);
   if (!pending) return;
-  const npc = encounter.npcs.find((entry) => entry.id === logEntry?.npcId) ?? encounter.npcs[0];
+  const npc = encounter.npcs.find((entry) => entry.id === (pending.npcId ?? logEntry?.npcId));
   if (!npc) return;
   const npcName = targetDisplayName(npc);
   const secret = npc.discovery.find((s) => s.secret);
@@ -6360,12 +6413,13 @@ async function resolveDiscovery(encounterId, userId, selections, logEntryId) {
   encounter.discoveries[userId].npcs[npc.id] ??= { facts: [], secretSkill: false };
   const discoveryRecord = encounter.discoveries[userId].npcs[npc.id];
   const reveals = discoveryRevealState(discoveryRecord, { create: true });
-  const actor = game.actors.get(logEntry?.actorId);
+  const actor = game.actors.get(pending.actorId ?? logEntry?.actorId);
+  if (!actor) return;
+  // Validate both questions against the same snapshot before revealing either.
+  const items = discoveryItems(encounter, npc, actor, discoveryRecord);
+  if (!validDiscoverySelections(items, Math.min(pending.choices, items.length), selections)) return;
   const learned = [];
-  for (const selection of selections) {
-    const { choice, named } = selection;
-    const { options, skillChoices } = discoveryChoiceOptions(encounter, npc, actor, discoveryRecord, []);
-    if (!options.some(([value]) => value === choice)) continue;
+  for (const { choice, named } of selections) {
     let fact = "";
     if (choice === "secret") { fact = secret ? `Secret Discovery Skill — ${secret.label}` : "No secret Discovery skill is configured."; discoveryRecord.secretSkill = !!secret; reveals.secret = true; }
     if (choice === "low") { fact = low ? `Lowest non-Lore DC — ${low.label}` : "No non-Lore Influence skill is configured."; if (low) low.known = true; reveals.low = true; }
@@ -6373,7 +6427,7 @@ async function resolveDiscovery(encounterId, userId, selections, logEntryId) {
     if (choice === "weakness") { fact = `${npc.weakness.label}: ${npc.weakness.description}`; reveals.weakness = true; }
     if (choice === "strength") { fact = `${npc.strength.label}: ${npc.strength.description}`; reveals.strength = true; }
     if (choice === "skill") {
-      const askedChoice = skillChoices.find((skill) => skill.slug === named);
+      const askedChoice = items.find(item => item.choice === "skill" && item.named === named);
       if (!askedChoice) continue;
       const askedLabel = askedChoice.label;
       const found = npc.influence.find((s) => s.slug === named);
@@ -6403,10 +6457,7 @@ async function resolveDiscovery(encounterId, userId, selections, logEntryId) {
   }
   if (!learned.length) return;
   if (logEntry) Object.assign(logEntry, { detailLabel: "Learned", details: [...(logEntry.details ?? []), ...learned] });
-  if (pending) {
-    pending.choices = Math.max(0, Number(pending.choices) - learned.length);
-    if (!pending.choices) encounter.pendingDiscoveries = encounter.pendingDiscoveries.filter((entry) => entry.id !== pending.id);
-  }
+  encounter.pendingDiscoveries = encounter.pendingDiscoveries.filter(entry => entry.id !== pending.id);
   await Store.save(encounter);
   game.socket.emit(SOCKET, { action: "refresh", userId });
   tracker?.render({ force: false });

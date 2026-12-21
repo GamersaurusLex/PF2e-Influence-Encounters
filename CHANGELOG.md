@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.46 — 2026-12-21
+
+- Choose both critical Discovery rewards in one dialog, including questions about two different trained skills.
+- Explain how many discoveries a successful check earned in chat and account for limited remaining choices.
+- Use the original player and target when the GM resolves a pending Discovery.
+
 ## 0.8.45 — 2026-12-11
 
 - Support recurring narrative complications when Awareness crosses a configured interval, including immediate check and manual adjustments.
